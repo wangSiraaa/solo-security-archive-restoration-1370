@@ -95,9 +95,35 @@ class TestCabinetAndWorkbench(unittest.TestCase):
         self.cab.sign_handover(receipt["receipt_id"], "东乙")
         held = {e["envelope_id"] for e in self.bench.present_envelopes("T1", ["东乙"])}
         self.assertIn(env["envelope_id"], held)
-        # 回单已完成，不能再签
-        with self.assertRaises(ValueError):
-            self.cab.sign_handover(receipt["receipt_id"], "东乙")
+        # 同一签收再次送达：幂等——不报错、封套不重复移交，只留“重新收到旧联”
+        again = self.cab.sign_handover(receipt["receipt_id"], "东乙")
+        self.assertEqual(again["state"], "completed")
+        self.assertEqual(len(again["redeliveries"]), 1)
+        delivery = self.cab.get_delivery(receipt["receipt_id"])
+        self.assertEqual(delivery["delivery_state"], "redelivered")
+        self.assertEqual(delivery["physical_holder_now"], "东乙")
+        # 柜存清单没有被重复追加
+        ledger = self.storage.load_ledger()
+        self.assertEqual(ledger["custodians"]["东乙"]["envelopes"].count(env["envelope_id"]), 1)
+
+    def test_delivery_three_states_and_lookup(self):
+        """接到待办 / 实际拿卷 / 重新收到旧联三态，且最终实交可凭原回单号查取。"""
+        self.cab.seal_volume("T1B", [(1, "页")], SITE_RECOVERY)
+        env = self._env("T1B", "西甲")
+        receipt = self.cab.start_handover(env["envelope_id"], "西甲", "东甲")
+        # 在途 = 接到待办
+        self.assertEqual(self.cab.delivery_state(receipt["receipt_id"]), "todo")
+        self.cab.sign_handover(receipt["receipt_id"], "东甲")
+        self.assertEqual(self.cab.delivery_state(receipt["receipt_id"]), "delivered")
+        got = self.cab.get_delivery(receipt["receipt_id"])
+        signed = self.storage.read_receipt(receipt["receipt_id"])
+        self.assertEqual(got["delivered_at"], signed["delivered_at"])
+        self.assertEqual(got["physical_holder_now"], "东甲")
+        # 撤销态回单保持待办语义且不能签收
+        env2 = self._env("T1B", "东乙")
+        r2 = self.cab.start_handover(env2["envelope_id"], "东乙", "东甲")
+        self.cab.cancel_handover(r2["receipt_id"])
+        self.assertEqual(self.cab.delivery_state(r2["receipt_id"]), "todo")
 
     def test_cancelled_handover_returns_material(self):
         self.cab.seal_volume("T2", [(1, "页")], SITE_RECOVERY)

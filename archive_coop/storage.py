@@ -23,6 +23,7 @@ class Storage:
         os.makedirs(os.path.join(self.root, "receipts"), exist_ok=True)
         os.makedirs(os.path.join(self.root, "copies"), exist_ok=True)
         os.makedirs(os.path.join(self.root, "manifests"), exist_ok=True)
+        os.makedirs(os.path.join(self.root, "evidence"), exist_ok=True)
         self.ledger_path = os.path.join(self.root, "ledger.json")
 
     # ---- 账本 ----
@@ -73,6 +74,17 @@ class Storage:
 
     def read_receipt(self, receipt_id: str) -> dict:
         with open(self.receipt_path(receipt_id), "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    # ---- 实交证据（开封柜签发给签发台的交接事实快照） ----
+    def evidence_path(self, evidence_id: str) -> str:
+        return os.path.join(self.root, "evidence", f"{evidence_id}.json")
+
+    def write_evidence(self, evidence: dict) -> None:
+        self._atomic_write_json(self.evidence_path(evidence["evidence_id"]), evidence)
+
+    def read_evidence(self, evidence_id: str) -> dict:
+        with open(self.evidence_path(evidence_id), "r", encoding="utf-8") as f:
             return json.load(f)
 
     # ---- 卷副本与清单 ----

@@ -12,6 +12,8 @@
 
 import base64
 import functools
+import hashlib
+import json
 import os
 import uuid
 from datetime import datetime
@@ -32,6 +34,18 @@ def _b64d(s: str) -> bytes:
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+def _ts(at: str | None) -> str:
+    """事件时刻：演练可显式给出（HH:MM 或 ISO），缺省取当前时钟。
+
+    显式 HH:MM 一律规整到整分钟（秒=00），保证跨分钟断点演练不受真实时钟秒数干扰。
+    """
+    if at is None:
+        return _now()
+    if len(at) == 5 and at[2] == ":":  # HH:MM -> 固定日期下的 ISO 整分钟时刻
+        return f"2026-12-05T{at}:00"
+    return at
 
 
 def _new_id(prefix: str) -> str:
@@ -163,7 +177,7 @@ class IssuingCabinet:
 
     # ---------- 交接 ----------
     @transactional
-    def start_handover(self, envelope_id: str, frm: str, to: str) -> dict:
+    def start_handover(self, envelope_id: str, frm: str, to: str, at: str | None = None) -> dict:
         """发起交接：封套进入在途，双方各执一张同份位回单。
 
         在途期间该封套不计入任何一方的有效柜存——回单不是材料。
@@ -186,13 +200,17 @@ class IssuingCabinet:
             "from": frm,
             "to": to,
             "state": "pending",          # pending -> completed / void
-            "created_at": _now(),
+            "created_at": _ts(at),
             "note": "交接回单仅为凭证，本身不是有效开封材料",
+            # 三态留痕：接到待办（pending 期）/ 实际拿卷（首次签收）/ 重新收到旧联（签收后再送达）
+            "delivery_attempts": [],
+            "redeliveries": [],
+            "delivered_at": None,
         }
         self.storage.write_receipt(receipt)
 
         env["status"] = "in_transit"
-        env["history"].append({"at": _now(), "event": "handover_started", "from": frm, "to": to})
+        env["history"].append({"at": _ts(at), "event": "handover_started", "from": frm, "to": to})
         self.storage.write_envelope(env)
 
         self.ledger["pending_handover"].append(
@@ -201,13 +219,31 @@ class IssuingCabinet:
         return receipt
 
     @transactional
-    def sign_handover(self, receipt_id: str, signer: str) -> dict:
-        """接收方签收：封套才真正进入接收方柜存。"""
+    def sign_handover(self, receipt_id: str, signer: str, at: str | None = None) -> dict:
+        """接收方签收。
+
+        幂等规则（修复同一签收再次送达）：
+        - 回单待签收且签收人正确：封套才真正移交一次，记“实际拿卷”，state -> completed；
+        - 回单已 completed：不再移动封套、不改 holder，只留一条“重新收到旧联”，原样回单返回；
+        - 回单 void 或签收人不对：拒绝。
+        无论送达几次，最终实交都可凭原回单号查取（get_delivery）。
+        """
         receipt = self.storage.read_receipt(receipt_id)
-        if receipt["state"] != "pending":
-            raise ValueError("回单不在待签收状态")
         if signer != receipt["to"]:
             raise PermissionError(f"只有接收方 {receipt['to']} 可以签收")
+        stamp = _ts(at)
+
+        if receipt["state"] == "completed":
+            # 同一签收再次送达：旧联重达，不产生第二次移交
+            event = {"at": stamp, "event": "redelivery", "by": signer,
+                     "note": "回单已签收，再次送达只留痕，封套不重复移交"}
+            receipt.setdefault("redeliveries", []).append(event)
+            receipt.setdefault("delivery_attempts", []).append(event)
+            self.storage.write_receipt(receipt)
+            return receipt
+
+        if receipt["state"] != "pending":
+            raise ValueError(f"回单状态为 {receipt['state']}，不能签收")
 
         env = self.storage.read_envelope(receipt["envelope_id"])
         frm, to = receipt["from"], receipt["to"]
@@ -216,11 +252,15 @@ class IssuingCabinet:
 
         env["status"] = "sealed"
         env["holder"] = to
-        env["history"].append({"at": _now(), "event": "received", "holder": to})
+        env["history"].append({"at": stamp, "event": "received", "holder": to})
         self.storage.write_envelope(env)
 
         receipt["state"] = "completed"
-        receipt["signed_at"] = _now()
+        receipt["signed_at"] = stamp
+        receipt["delivered_at"] = stamp
+        event = {"at": stamp, "event": "physical_delivery", "by": signer,
+                 "note": "实际拿卷：封套首次进入接任人柜存"}
+        receipt.setdefault("delivery_attempts", []).append(event)
         self.storage.write_receipt(receipt)
         self.ledger["pending_handover"] = [
             h for h in self.ledger["pending_handover"] if h["receipt_id"] != receipt_id
@@ -228,14 +268,14 @@ class IssuingCabinet:
         return receipt
 
     @transactional
-    def cancel_handover(self, receipt_id: str) -> dict:
+    def cancel_handover(self, receipt_id: str, at: str | None = None) -> dict:
         """撤销交接：封套退回交出方柜存。"""
         receipt = self.storage.read_receipt(receipt_id)
         if receipt["state"] != "pending":
             raise ValueError("回单不在待签收状态")
         env = self.storage.read_envelope(receipt["envelope_id"])
         env["status"] = "sealed"
-        env["history"].append({"at": _now(), "event": "handover_cancelled"})
+        env["history"].append({"at": _ts(at), "event": "handover_cancelled"})
         self.storage.write_envelope(env)
         receipt["state"] = "void"
         self.storage.write_receipt(receipt)
@@ -243,6 +283,73 @@ class IssuingCabinet:
             h for h in self.ledger["pending_handover"] if h["receipt_id"] != receipt_id
         ]
         return receipt
+
+    # ---------- 实交证据（交给签发台） ----------
+    def get_delivery(self, receipt_id: str) -> dict:
+        """凭原回单号查取最终实交：区分接到待办、实际拿卷、重新收到旧联。"""
+        receipt = self.storage.read_receipt(receipt_id)
+        env = self.storage.read_envelope(receipt["envelope_id"])
+        return {
+            "receipt_id": receipt_id,
+            "envelope_id": receipt["envelope_id"],
+            "volume_id": receipt["volume_id"],
+            "index": receipt["index"],
+            "generation": receipt["generation"],
+            "from": receipt["from"],
+            "to": receipt["to"],
+            "state": receipt["state"],
+            "delivery_state": self.delivery_state(receipt_id),
+            "delivered_at": receipt.get("delivered_at"),
+            "physical_holder_now": env["holder"],
+            "attempts": receipt.get("delivery_attempts", []),
+            "redeliveries": receipt.get("redeliveries", []),
+        }
+
+    def delivery_state(self, receipt_id: str) -> str:
+        """三态：todo（接到待办，未实交）/ delivered（实际拿卷）/ redelivered（签收后旧联又送达）。"""
+        receipt = self.storage.read_receipt(receipt_id)
+        if receipt["state"] != "completed":
+            return "todo"
+        return "redelivered" if receipt.get("redeliveries") else "delivered"
+
+    @transactional
+    def issue_handover_evidence(self, receipt_id: str, at: str | None = None) -> dict:
+        """对一笔已实交回单签发证据快照，供独立签发台核验接任人交替、授权地点与当时掌物。
+
+        - 只有 completed（真的把封卷交给接任人）才能出证；在途/撤销一律拒。
+        - 证据快照封卷当时的 holder 与柜号，并带摘要防篡改；卷钥不出柜，证据不含任何钥材料。
+        """
+        receipt = self.storage.read_receipt(receipt_id)
+        if receipt["state"] != "completed":
+            raise ValueError(f"回单 {receipt_id} 状态 {receipt['state']}，未实交，不能签发证据")
+        env = self.storage.read_envelope(receipt["envelope_id"])
+        custodian = self.ledger["custodians"][receipt["to"]]
+        payload = {
+            "volume_id": receipt["volume_id"],
+            "envelope_id": receipt["envelope_id"],
+            "index": receipt["index"],
+            "generation": receipt["generation"],
+            "predecessor": receipt["from"],
+            "successor": receipt["to"],
+            "site": custodian["site"],
+            "cabinet_id": custodian["cabinet_id"],
+            "held_at_evidence": env["holder"],
+            "delivered_at": receipt["delivered_at"],
+            "receipt_id": receipt_id,
+        }
+        digest = hashlib.sha256(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        evidence = {
+            "evidence_id": _new_id("EVD"),
+            "issued_at": _ts(at),
+            "payload": payload,
+            "digest": digest,
+            "issuer": "IssuingCabinet",
+        }
+        self.storage.write_evidence(evidence)
+        self.ledger.setdefault("evidence_index", []).append(evidence["evidence_id"])
+        return evidence
 
     # ---------- 补发换代 ----------
     @transactional
